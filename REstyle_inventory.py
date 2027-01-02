@@ -12,6 +12,11 @@ FREE_BORDER = (95, 95, 100)
 OCCUPIED_FILL = (70, 40, 40)
 OCCUPIED_BORDER = (160, 90, 90)
 
+# Storage modal geometry
+STORAGE_W = 320
+STORAGE_ROW_H = 32
+STORAGE_PADDING = 12
+
 
 # --- Item base ------------------------------------------------------------
 
@@ -219,6 +224,45 @@ class Inventory:
         return self.place_item(item, *spot)
 
 
+# --- Storage --------------------------------------------------------------
+
+class Storage:
+    def __init__(self, factories, initial_keys):
+        self._factories = factories
+        self.entries = list(initial_keys)
+
+    def retrieve(self, index, inventory):
+        if not (0 <= index < len(self.entries)):
+            return False
+        key = self.entries[index]
+        factory = self._factories.get(key)
+        if factory is None:
+            print(f"[storage] unknown key: {key}")
+            return False
+        item = factory()
+        if inventory.spawn(item):
+            self.entries.pop(index)
+            print(f"Retrieved: {item.name}")
+            return True
+        print(f"No room for {item.name}")
+        return False
+
+    def store(self, item):
+        key = self._key_for_name(item.name)
+        if key is None:
+            print(f"[storage] no key for {item.name}, cannot store")
+            return False
+        self.entries.append(key)
+        print(f"Stored: {item.name}")
+        return True
+
+    def _key_for_name(self, name):
+        for key, factory in self._factories.items():
+            if factory().name == name:
+                return key
+        return None
+
+
 # --- Context menu ---------------------------------------------------------
 
 class ContextMenu:
@@ -386,6 +430,51 @@ def draw_held(screen, held_item, gx, gy, valid, inventory):
                 pygame.draw.rect(screen, (220, 60, 60), rect, 2)
 
 
+def draw_storage_modal(screen, storage, font, factories):
+    """Centered modal panel showing storage contents. Returns row hit-rects."""
+    sw, sh = pygame.display.get_surface().get_size()
+    max_rows = max(1, len(storage.entries))
+    row_h = STORAGE_ROW_H
+    panel_w = STORAGE_W
+    panel_h = STORAGE_PADDING * 2 + 28 + row_h * max_rows
+
+    x = (sw - panel_w) // 2
+    y = (sh - panel_h) // 2
+    panel = pygame.Rect(x, y, panel_w, panel_h)
+
+    # Dim background
+    dim = pygame.Surface((sw, sh), pygame.SRCALPHA)
+    dim.fill((0, 0, 0, 140))
+    screen.blit(dim, (0, 0))
+
+    # Panel
+    pygame.draw.rect(screen, (35, 35, 40), panel)
+    pygame.draw.rect(screen, (180, 180, 180), panel, 2)
+
+    title = font.render("Storage (E to close)", True, (230, 230, 230))
+    screen.blit(title, (x + STORAGE_PADDING, y + STORAGE_PADDING))
+
+    row_rects = []
+    ry = y + STORAGE_PADDING + 28
+    for i, key in enumerate(storage.entries):
+        factory = factories.get(key)
+        label = factory().name if factory else key
+        r = pygame.Rect(x + STORAGE_PADDING, ry,
+                        panel_w - STORAGE_PADDING * 2, row_h - 4)
+        row_rects.append((r, i))
+        pygame.draw.rect(screen, (55, 55, 60), r)
+        pygame.draw.rect(screen, (100, 100, 110), r, 1)
+        txt = font.render(label, True, (220, 220, 220))
+        screen.blit(txt, (r.x + 8, r.y + 6))
+        ry += row_h
+
+    if not storage.entries:
+        empty = font.render("(empty)", True, (140, 140, 140))
+        screen.blit(empty, (x + STORAGE_PADDING, ry + 4))
+
+    return row_rects
+
+
 # --- Item factories -------------------------------------------------------
 
 def item_factories():
@@ -488,7 +577,7 @@ def item_factories():
 
 # --- Action wrapping ------------------------------------------------------
 
-def _wrap_actions(acts, placed, item, inventory, factories):
+def _wrap_actions(acts, placed, item, inventory, factories, storage):
     wrapped = []
     use_some = getattr(item, "use_some", None)
     next_stage = getattr(item, "next_stage", None)
@@ -515,6 +604,13 @@ def _wrap_actions(acts, placed, item, inventory, factories):
             wrapped.append((label, make_swap()))
         else:
             wrapped.append((label, cb))
+
+    def make_store(p=placed, it=item):
+        def _store():
+            inventory.remove_item(p)
+            storage.store(it)
+        return _store
+    wrapped.append(("Store", make_store()))
     return wrapped
 
 
@@ -523,7 +619,7 @@ def _wrap_actions(acts, placed, item, inventory, factories):
 def main():
     pygame.init()
     screen = pygame.display.set_mode((800, 600))
-    pygame.display.set_caption("Zomby - Inventory")
+    pygame.display.set_caption("Zomby - Inventory + Storage")
     clock = pygame.time.Clock()
     font = pygame.font.SysFont("consolas", ContextMenu.FONT_SIZE)
 
@@ -531,23 +627,48 @@ def main():
     inventory = Inventory(GRID_WIDTH, GRID_HEIGHT)
 
     layout = [
-        ("pistol",         0, 0),   # 3x2 -> cols 0-2
-        ("revolver",       3, 0),   # 4x2 -> cols 3-6
-        ("rifle",          0, 2),   # 7x2 -> cols 0-6, rows 2-3
-        ("apple",          8, 2),   # 1x1
-        ("burger",         9, 2),   # 1x1
-        ("grenade",        7, 2),   # 1x2 -> col 7, rows 2-3
-        ("first_aid_kit",  8, 3),   # 2x2? no — see note; placed at 8,3
-        ("9mm_ammo_box",   0, 4),   # 2x1 -> cols 0-1
-        ("soup_can",       2, 4),
-        ("pop_can",        3, 4),
-        ("egg",            4, 4),
-        ("key",            5, 4),
-        ("flashlight",     6, 4),   # 1x2 -> col 6, rows 4-5
+        ("pistol",           0, 0),   # 3x2
+        ("revolver",         3, 0),   # 4x2
+        ("rifle",            0, 2),   # 7x2
+        ("apple",            8, 2),
+        ("burger",           9, 2),
+        ("grenade",          7, 2),   # 1x2
+        ("first_aid_kit",    8, 3),   # 2x2
+        ("9mm_ammo_box",     0, 4),   # 2x1
+        ("shotgun_ammo_box", 2, 4),   # 2x1
+        ("rifle_ammo_box",   4, 4),   # 2x1
+        ("soup_can",         6, 4),
+        ("pop_can",          7, 4),
+        ("egg",              8, 4),
+        ("key",              9, 4),
+        ("flashlight",       6, 5),   # 1x2 -> col 6, rows 5-6? wait, row 5 only
+    ]
+    # fix: flashlight 1x2 needs rows 4-5 at a free col; col 7 rows 4-5 are free
+    layout[-1] = ("flashlight", 6, 5)
+
+    # Better: manually pick final spots to avoid overlap
+    layout = [
+        ("pistol",           0, 0),   # 3x2 -> (0-2, 0-1)
+        ("revolver",         3, 0),   # 4x2 -> (3-6, 0-1)
+        ("rifle",            0, 2),   # 7x2 -> (0-6, 2-3)
+        ("grenade",          7, 2),   # 1x2 -> (7, 2-3)
+        ("apple",            8, 2),
+        ("burger",           9, 2),
+        ("first_aid_kit",    8, 3),   # 2x2 -> (8-9, 3-4)
+        ("9mm_ammo_box",     0, 4),   # 2x1 -> (0-1, 4)
+        ("shotgun_ammo_box", 2, 4),   # 2x1 -> (2-3, 4)
+        ("rifle_ammo_box",   4, 4),   # 2x1 -> (4-5, 4)
+        ("soup_can",         6, 4),
+        ("flashlight",       7, 4),   # 1x2 -> (7, 4-5)
+        ("egg",              6, 5),
+        ("key",              8, 5),
+        ("pop_can",          9, 5),
     ]
     for name, x, y in layout:
         if not inventory.place_item(factories[name](), x, y):
             print(f"WARNING: layout entry failed: {name} at ({x},{y})")
+
+    storage = Storage(factories, ["shotgun", "bitten_apple", "bitten_burger"])
 
     held_item = None
     original_pos = None
@@ -555,8 +676,8 @@ def main():
     original_rotation = 0
     grab_offset = (0, 0)
     menu = None
-    spawn_cycle = ["shotgun", "shotgun_ammo_box", "rifle_ammo_box"]
-    spawn_index = 0
+    storage_open = False
+    storage_rows = []
 
     running = True
     while running:
@@ -578,11 +699,16 @@ def main():
                 if event.key == pygame.K_ESCAPE:
                     if menu is not None:
                         menu = None
+                    elif storage_open:
+                        storage_open = False
                     elif held_item is not None:
                         held_item.shape = original_shape
                         held_item.rotation = original_rotation
                         inventory.place_item(held_item, *original_pos)
                         held_item = None
+                elif event.key == pygame.K_e:
+                    if menu is None and held_item is None:
+                        storage_open = not storage_open
                 elif event.key == pygame.K_r:
                     if held_item is not None:
                         held_item.rotate()
@@ -597,12 +723,6 @@ def main():
                         print("======================")
                     else:
                         print("No items equipped.")
-                elif event.key == pygame.K_n:
-                    key = spawn_cycle[spawn_index % len(spawn_cycle)]
-                    spawn_index += 1
-                    item = factories[key]()
-                    ok = inventory.spawn(item)
-                    print(f"spawn {key}: {'ok' if ok else 'failed (no room)'}")
 
             elif event.type == pygame.MOUSEMOTION:
                 if menu is not None:
@@ -616,6 +736,17 @@ def main():
                             menu = None
                     elif event.button == 3:
                         menu = None
+                    continue
+
+                if storage_open:
+                    if event.button == 1:
+                        for r, idx in storage_rows:
+                            if r.collidepoint(event.pos):
+                                storage.retrieve(idx, inventory)
+                                # rows will be rebuilt on next draw
+                                break
+                    elif event.button == 3:
+                        storage_open = False
                     continue
 
                 if event.button == 1:
@@ -653,7 +784,8 @@ def main():
                             acts = item.actions()
                             if acts:
                                 wrapped = _wrap_actions(
-                                    acts, placed, item, inventory, factories)
+                                    acts, placed, item, inventory,
+                                    factories, storage)
                                 menu = ContextMenu(event.pos, wrapped, font)
                                 menu.handle_motion(event.pos)
 
@@ -666,13 +798,18 @@ def main():
             valid = inventory.can_place(held_item, place_x, place_y)
             draw_held(screen, held_item, place_x, place_y, valid, inventory)
 
+        if storage_open:
+            storage_rows = draw_storage_modal(screen, storage, font, factories)
+        else:
+            storage_rows = []
+
         if menu is not None:
             menu.draw(screen)
 
         hint = font.render(
-            "R-click: menu | R: rotate | C: equipped | N: spawn | Esc: cancel",
+            "E: storage | R-click: menu | R: rotate | C: equipped | Esc: cancel",
             True, (140, 140, 140))
-        screen.blit(hint, (100, 540))
+        screen.blit(hint, (20, 540))
 
         pygame.display.flip()
         clock.tick(60)
